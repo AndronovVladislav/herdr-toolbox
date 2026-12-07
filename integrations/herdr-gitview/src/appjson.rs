@@ -81,7 +81,8 @@
 //!     that repo to skip it. Always `false` in branch scope.
 //! - `diff --repo DIR --path P --kind K [--orig P] [--cached]
 //!   [--merge-base SHA --base LABEL] [--commit SHA] [--theme dark|light]
-//!   [--unfold] [--unless HASH] [--on M]` → `{rows: [{k, o, n, m, bg, s}],
+//!   [--unfold | --expand-folds '[[START,END],...]'] [--unless HASH] [--on M]` →
+//!   `{rows: [{k, o, n, m, bg, s, fold?}],
 //!   truncated, first_change, empty, binary, hash}`: rows as the TUI
 //!   renders them; the palette's tints come as roles (`@ins`, `@del`,
 //!   `@ins_emph`, `@del_emph`, `@gutter`, `@fold`, `@fold_fg`) so the mod
@@ -522,6 +523,8 @@ struct RowOut {
     n: Option<u32>,
     m: String,
     bg: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fold: Option<(u32, u32)>,
     /// `[text, fg, bg]` per span.
     s: Vec<(String, Option<String>, Option<String>)>,
 }
@@ -650,6 +653,9 @@ fn diff(a: &Args) -> Result<Value> {
             merge_base: merge_base.to_string(),
         });
     }
+    let expanded = a.value("expand-folds").unwrap_or("[]");
+    let ranges = serde_json::from_str(expanded)
+        .context("diff: --expand-folds must be an array of line ranges")?;
     let (old, new) = crate::preview::worker::load_sides(&repo, &req).map_err(anyhow::Error::msg)?;
     // Everything the rows are made of; the same hash, the same rows.
     let hash = crate::appfile::digest(&[
@@ -662,13 +668,14 @@ fn diff(a: &Args) -> Result<Value> {
         },
         &cfg.context_lines.to_le_bytes(),
         &cfg.tab_width.to_le_bytes(),
+        expanded.as_bytes(),
         old.as_bytes(),
         new.as_bytes(),
     ]);
     if a.value("unless") == Some(hash.as_str()) {
         return Ok(json!({ "same": true, "hash": hash }));
     }
-    let doc = crate::preview::worker::build_doc(&cfg, &req, &old, &new, MAX_ROWS);
+    let doc = crate::preview::worker::build_doc(&cfg, &req, &old, &new, MAX_ROWS, &ranges);
     let text = doc.tagged_text();
     let rows = text
         .lines
@@ -689,6 +696,7 @@ fn diff(a: &Args) -> Result<Value> {
                 o,
                 n,
                 bg: hex(line.style.bg),
+                fold: doc.fold_range_at(i),
                 s: merged(
                     line.spans
                         .iter()

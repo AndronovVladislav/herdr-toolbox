@@ -50,14 +50,18 @@ const diffShown = (v) => !v.inPreview();
 // keys card.
 const KEYS = [
   { caps: ["j", "k"], label: "move", on: { j: inDiff((v) => v.line(1)), down: inDiff((v) => v.line(1)), k: inDiff((v) => v.line(-1)), up: inDiff((v) => v.line(-1)) } },
-  { caps: ["pageup", "pagedown"], label: "a page", on: { pagedown: inDiff((v) => v.line(v.page())), space: inDiff((v) => v.line(v.page())), pageup: inDiff((v) => v.line(-v.page())) } },
+  { caps: ["pageup", "pagedown"], label: "a page", on: { pagedown: inDiff((v) => v.movePage(1)), space: inDiff((v) => v.movePage(1)), pageup: inDiff((v) => v.movePage(-1)) } },
   { caps: ["g", "G"], label: "top / bottom", on: { g: inDiff((v) => v.line(-Infinity)), home: inDiff((v) => v.line(-Infinity)), G: inDiff((v) => v.line(Infinity)), end: inDiff((v) => v.line(Infinity)) } },
   { caps: ["h", "l"], label: "scroll sideways", on: { h: inDiff((v) => v.sideways(-1)), left: inDiff((v) => v.sideways(-1)), l: inDiff((v) => v.sideways(1)), right: inDiff((v) => v.sideways(1)) } },
   { caps: ["s"], label: "stage", rank: 1, on: { s: (v, cx) => v.act("stage", cx) } },
   { caps: ["u"], label: "unstage", rank: 2, on: { u: (v, cx) => v.act("unstage", cx) } },
   { caps: ["m"], label: "diff / preview", rank: 4, when: (v) => Boolean(previewKind(v.view)), on: { m: (v, cx) => v.togglePreview(cx) } },
   { caps: ["b"], label: "unified / split", when: diffShown, on: { b: inDiff((v) => v.toggleSplit()) } },
+  { caps: ["z"], label: "soft wrap", when: diffShown, on: { z: inDiff((v, cx) => v.toggleWrap(cx)) } },
   { caps: ["v"], label: "select", rank: 5, when: diffShown, on: { v: inDiff((v) => { v.anchor = v.anchor === null ? v.cursor : null; }) } },
+  { caps: ["shift-up", "shift-down"], label: "extend line selection", when: diffShown, on: {
+    "shift-up": inDiff((v) => v.line(-1, true)), "shift-down": inDiff((v) => v.line(1, true)),
+  } },
   { caps: ["a"], label: "note", rank: 6, when: diffShown, on: { a: inDiff((v) => v.annotate()) } },
   { caps: ["enter"], label: (v) => editorLabel(v.view?.root, v.view?.on), rank: 3, on: { enter: (v, cx) => v.enterKey(cx), e: (v, cx) => v.edit(null, cx) } },
   { caps: ["o"], label: "open in visual editor", when: (v) => Boolean(v.view && !v.view.on), on: { o: (v, cx) => v.openVisualAtCursor(cx) } },
@@ -101,11 +105,12 @@ export default class GitDiff extends View {
     this.showing = 0;
     this.diff = EMPTY;
     this.split = false;
+    this.softWrap = localStorage.getItem("gitview.diff.softWrap") === "on";
     this.side = "right";
     this.cursor = 0;
     this.anchor = null;
     this.dragging = false;
-    this.unfold = false;
+    this.expanded = [];
     this.width = shared("gitview.paneWidth") ?? 0; // the last pane's: a new pane lays out right away
     this.preview = null; // {view, kind, …} (preview.js), or {view, failed}
     this.diffView = null; // the view `diff` is of
@@ -187,7 +192,7 @@ export default class GitDiff extends View {
       // after 150 ms); what belongs to the old rows goes now.
       this.cursorMoved = false;
       this.anchor = null;
-      this.unfold = false;
+      this.expanded = [];
       this.pendingNote = null;
       this.switchedAt = Date.now();
       cx.spawn(async (cx) => { await cx.sleep(160); cx.notify(); });
@@ -270,19 +275,20 @@ export default class GitDiff extends View {
   // `quiet`: no spinner (a reload of the same file).
   // A reload of the same rows asks `--unless` their hash: when nothing
   // changed the engine says {same}, and nothing is parsed or redrawn.
-  loadDiff(cx, { keep, line = null, quiet = false }) {
+  loadDiff(cx, { keep, line = null, foldLine = null, quiet = false }) {
     const asked = this.asked;
-    this.asked = asked ? { keep: asked.keep && keep, line: line ?? asked.line } : { keep, line };
+    this.asked = asked ? { keep: asked.keep && keep, line: line ?? asked.line, foldLine: foldLine ?? asked.foldLine } : { keep, line, foldLine };
     this.loads.latest(cx, "diff", async (cx) => {
       const view = this.view;
-      const { keep, line } = this.asked ?? { keep: true, line: null };
+      const { keep, line, foldLine } = this.asked ?? { keep: true };
       this.asked = null;
       if (!view) return;
-      const args = diffArgs(view, { dark: this.dark, unfold: this.unfold });
+      const args = diffArgs(view, { dark: this.dark });
+      if (this.expanded.length) args.push("--expand-folds", JSON.stringify(this.expanded));
       const again = keep && !line && sameFile(this.diffView, view) && JSON.stringify(args) === this.diffArgs;
       let diff;
       try {
-        diff = await gv(again && this.diff.hash ? diffArgs(view, { dark: this.dark, unfold: this.unfold, unless: this.diff.hash }) : args);
+        diff = await gv(again && this.diff.hash ? [...args, "--unless", this.diff.hash] : args);
         // The rows shown are still right; the cursor record follows the
         // file anyway (back from another file's Preview, the same diff).
         if (diff.same) return this.publishCursor();
@@ -301,7 +307,7 @@ export default class GitDiff extends View {
       // The same file again (an agent's edit, unfold): the cursor, the
       // selection's anchor and the view stay on their lines, not on their
       // row numbers, which move when lines come or go above them.
-      const keepLines = keep && !line && !another ? { cursor: this.lineKey(this.cursor), anchor: this.lineKey(this.anchor), offset: this.rowOffset(this.cursor) } : null;
+      const keepLines = keep && !line && !another ? { cursor: foldLine ? { n: foldLine } : this.lineKey(this.cursor), anchor: this.lineKey(this.anchor), offset: this.rowOffset(this.cursor) } : null;
       this.diff = diff;
       if (another) this.maxCols = 0;
       cx.spawn(async (cx) => {
@@ -335,18 +341,18 @@ export default class GitDiff extends View {
     });
   }
 
-  // Row i as a line: its new-side number, else its old side's (null: a
-  // fold, nothing).
+  // A fold anchors to the first line it hides.
   lineKey(i) {
     const r = i === null ? null : this.diff.rows[i];
-    return r ? (r.n ? { n: r.n } : r.o ? { o: r.o } : null) : null;
+    const n = r?.n ?? r?.fold?.[0];
+    return n ? { n } : r?.o ? { o: r.o } : null;
   }
 
   // The row of that line in the diff now; a line that went: the nearest.
   rowOf(key) {
     if (!key) return -1;
     const rows = this.diff.rows;
-    const exact = rows.findIndex((r) => (key.n ? r.n === key.n : r.o === key.o));
+    const exact = rows.findIndex((r) => (key.n ? (r.n ?? r.fold?.[0]) === key.n : r.o === key.o));
     if (exact >= 0 || !key.n) return exact;
     let best = -1;
     rows.forEach((r, i) => { if (r.n && (best < 0 || Math.abs(r.n - key.n) < Math.abs(rows[best].n - key.n))) best = i; });
@@ -402,6 +408,36 @@ export default class GitDiff extends View {
     this.pendingReveal = { row: this.cursor, center: true };
   }
 
+  toggleWrap(cx) {
+    this.softWrap = !this.softWrap;
+    localStorage.setItem("gitview.diff.softWrap", this.softWrap ? "on" : "off");
+    this.sizeContent();
+    cx.notify();
+  }
+
+  // Prepare visual fragments in slices outside render, including for a
+  // single minified line. Changes to the file or width supersede old work.
+  requestWrap(cx) {
+    const base = this.baseDisplay;
+    const viewport = this.scroll.vw || this.width;
+    const columns = this.softWrap && viewport > 0 ? Math.max(1, Math.floor(((viewport - (this.split ? 1 : 0)) / (this.split ? 2 : 1) - 8) / this.col)) : 0;
+    if (this.wrapRequest?.base === base && this.wrapRequest.columns === columns) return;
+    const request = { base, columns };
+    this.wrapRequest = request;
+    if (!columns) return;
+    const rows = this.diff.rows;
+    cx.spawn(async (task) => {
+      const display = [];
+      for (const item of diffs.wrapDisplay(base, rows, columns)) {
+        display.push(item);
+        if (display.length % 256 === 0) await task.sleep(1);
+        if (this.wrapRequest !== request || this.diff.rows !== rows) return;
+      }
+      request.display = display;
+      task.notify();
+    });
+  }
+
   splitModel() {
     if (this.splitDiff !== this.diff) {
       this.splitDiff = this.diff;
@@ -417,9 +453,13 @@ export default class GitDiff extends View {
     return new Set(splitRange(layout, this.anchor, this.cursor, side));
   }
 
-  line(delta) {
+  line(delta, extend = false) {
     const n = this.diff.rows.length;
     if (!n) return;
+    if (extend) {
+      this.shiftSelection = true;
+      if (this.anchor === null) this.anchor = this.cursor;
+    }
     this.cursorMoved = true;
     this.cursor = this.split ? splitStep(this.splitModel(), this.cursor, delta, this.side)
       : Math.min(n - 1, Math.max(0, this.cursor + delta));
@@ -444,7 +484,7 @@ export default class GitDiff extends View {
   // The sideways content width, from the data: the widest row's display
   // columns plus room, at one column's width. Redraws when it changed.
   sizeContent(cx) {
-    if (this.scroll.setContent((this.maxCols + PAD_COLS) * this.col * (this.split ? 2 : 1))) cx?.notify();
+    if (this.scroll.setContent(this.softWrap ? 0 : (this.maxCols + PAD_COLS) * this.col * (this.split ? 2 : 1))) cx?.notify();
   }
 
   // One column's measured width (px), from the probe: on a font, size or
@@ -453,6 +493,7 @@ export default class GitDiff extends View {
     if (!(col > 0) || col === this.col) return;
     this.col = col;
     this.sizeContent(cx);
+    if (this.softWrap) cx.notify();
   }
 
   // J/K: the next or previous file of the list.
@@ -467,7 +508,24 @@ export default class GitDiff extends View {
 
   // ---- actions --------------------------------------------------------------
 
-  // The lines a page moves.
+  // A page of wrapped text can be part of just one source line.
+  movePage(dir) {
+    if (!this.softWrap || !this.display?.length || !this.scroll.height) return this.line(dir * this.page());
+    this.scroll.top += dir * Math.max(diffs.ROW, this.scroll.height - 2 * diffs.ROW);
+    this.scroll.clamp();
+    const at = this.scroll.indexAt(0);
+    for (let i = at; i >= 0 && i < this.display.length; i += dir) {
+      const item = this.display[i];
+      const index = item.index ?? item[this.side] ?? item.left ?? item.right;
+      if (index == null) continue;
+      this.cursor = index;
+      this.cursorMoved = true;
+      this.publishCursor();
+      break;
+    }
+  }
+
+  // The lines an unwrapped page moves.
   page() {
     return Math.max(1, Math.floor((this.scroll.height || 360) / diffs.ROW) - 2);
   }
@@ -476,7 +534,7 @@ export default class GitDiff extends View {
   // where the cursor was moved to in Diff).
   enterKey(cx) {
     if (this.inPreview()) return this.edit(this.cursorMoved ? null : 1, cx);
-    if (this.diff.rows[this.cursor]?.k === "fold") return this.unfoldAll(cx);
+    if (this.diff.rows[this.cursor]?.k === "fold") return this.unfoldAt(this.cursor, cx);
     this.edit(null, cx);
   }
 
@@ -608,22 +666,48 @@ export default class GitDiff extends View {
 
   key(e, cx) {
     const k = keyName(e);
-    if (!k) return false;
     if (this.pendingNote) {
       if (k !== "escape") return false; // the composer types
       this.pendingNote = null;
       this.focusHere(cx);
       return true;
     }
-    const act = actionFor([KEYS], k);
-    if (!act) return false;
-    act(this, cx);
-    return true;
+    const shift = e.modifiers?.shift;
+    const act = k && actionFor([KEYS], shift && (k === "up" || k === "down") ? `shift-${k}` : k);
+    const clear = this.shiftSelection && !shift;
+    // A note captures the range before the temporary selection disappears.
+    if (clear && k === "a") act?.(this, cx);
+    if (clear) {
+      this.shiftSelection = false;
+      this.anchor = null;
+    }
+    if (act) {
+      if (!clear || k !== "a") act(this, cx);
+      return true;
+    }
+    if (clear) cx.notify();
+    return false;
   }
 
-  unfoldAll(cx) {
-    this.unfold = true;
-    if (this.view) this.loadDiff(cx, { keep: true });
+  unfoldAt(index, cx, edge = "last") {
+    const range = this.diff.rows[index]?.fold;
+    if (!range || !this.ready()) return;
+    const [first, last] = range;
+    if (this.expanded.some(([start, end]) => start <= last && end >= first)) return;
+    const count = diffs.foldBatch(range);
+    let start = edge === "first" ? first : last - count + 1;
+    let end = start + count - 1;
+    const foldLine = start;
+    // Coalesce batches from either edge, including the last batch joining both.
+    this.expanded = this.expanded.filter(([a, b]) => {
+      if (b === start - 1) start = a;
+      else if (a === end + 1) end = b;
+      else return true;
+      return false;
+    });
+    this.expanded.push([start, end]);
+    this.cursor = index;
+    this.loadDiff(cx, { keep: true, foldLine });
   }
 
   command(command, cx) {
@@ -651,14 +735,17 @@ export default class GitDiff extends View {
 
   // ---- mouse ----------------------------------------------------------------
 
-  down(index, e, cx, side = null) {
+  down(index, e, cx, side = null, foldEdge = "last") {
     if (side) this.side = side;
     if (!this.pendingNote?.id) this.focusHere(cx);
     this.flash.clear();
-    if (this.diff.rows[index]?.k === "fold") return this.unfoldAll(cx);
+    if (this.diff.rows[index]?.k === "fold") return this.unfoldAt(index, cx, foldEdge);
     this.cursor = index;
     this.cursorMoved = true;
-    if (!e.modifiers?.shift) this.anchor = index;
+    if (!e.modifiers?.shift) {
+      this.shiftSelection = false;
+      this.anchor = index;
+    }
     else if (this.anchor === null) this.anchor = index;
     this.dragging = true;
     this.publishCursor();
@@ -753,12 +840,31 @@ export default class GitDiff extends View {
     // changed (a render comes on every wheel tick and any shared write).
     const dispKey = [this.diff, JSON.stringify(notes.map((n) => [n.id, n.end, n.start, n.oldSide, n.text])), this.pendingNote?.after ?? null, this.split];
     if (!this.dispKey || dispKey.some((k, i) => k !== this.dispKey[i])) {
-      this.display = this.split ? diffs.splitRows(this.diff, this.splitModel(), notes, dispKey[2])
+      this.baseDisplay = this.split ? diffs.splitRows(this.diff, this.splitModel(), notes, dispKey[2])
         : diffs.displayRows(this.diff, notes, dispKey[2]);
-      this.scroll.measure(this.display.map(diffs.rowSize));
       // Width is measured once per loaded diff, never as part of a redraw.
       this.sizeContent();
       this.dispKey = dispKey;
+    }
+    this.requestWrap(cx);
+    const next = this.wrapRequest.display ?? (this.wrapRequest.columns && this.displayBase === this.baseDisplay ? this.display : this.baseDisplay);
+    if (next !== this.display) {
+      const at = this.displayBase === this.baseDisplay ? this.scroll.indexAt(0) : -1;
+      const top = this.display?.[at];
+      const offset = this.scroll.top - (this.scroll.offsets[at] ?? 0);
+      this.display = next;
+      this.displayBase = this.baseDisplay;
+      this.scroll.measure(next.map(diffs.rowSize));
+      if (top) {
+        const index = top.index ?? top.left ?? top.right;
+        const start = next.findIndex((item) => item === top || diffs.containsIndex(item, index));
+        if (start >= 0) {
+          let at = start;
+          while ((next[at].part ?? 0) < (top.part ?? 0) && diffs.containsIndex(next[at + 1] ?? {}, index)) at++;
+          this.scroll.top = this.scroll.offsets[at] + offset;
+          this.scroll.clamp();
+        }
+      }
     }
     if (this.pendingAnchor) {
       // The kept line back where it was on screen.
@@ -792,7 +898,7 @@ export default class GitDiff extends View {
       activeSide: this.split ? sideOf(this.splitModel(), this.anchor ?? this.cursor, this.side) : null,
       cursorSide: this.split ? sideOf(this.splitModel(), this.cursor, this.side) : null,
       selectedIndices: this.splitSelection(),
-      onDown: (i, e, cx, side) => this.down(i, e, cx, side),
+      onDown: (i, e, cx, side, foldEdge) => this.down(i, e, cx, side, foldEdge),
       onMove: (i, cx) => this.over(i, cx),
       onEditNote: b.old ? null : (n, cx) => this.editNote(n, cx),
       onDeleteNote: (n, cx) => { removeNotes(key, [n.id]); cx.notify(); },
@@ -849,7 +955,10 @@ export default class GitDiff extends View {
       })
       .child(diffHeader(t, this.view, {
         loading: this.loads.shown(),
-        mode: !preview && this.view && this.ready() ? { split: this.split, toggle: (cx) => { this.toggleSplit(); cx.notify(); } } : null,
+        mode: !preview && this.view && this.ready() ? {
+          split: this.split, toggle: (cx) => { this.toggleSplit(); cx.notify(); },
+          wrap: this.softWrap, toggleWrap: (cx) => this.toggleWrap(cx),
+        } : null,
         onClose: this.place.closeButton ? () => this.closePane() : null,
         rich: rich ? { preview, compact: this.width < 420, onPick: (on, cx) => { this.togglePreview(cx, on); cx.notify(); } } : null,
       }))

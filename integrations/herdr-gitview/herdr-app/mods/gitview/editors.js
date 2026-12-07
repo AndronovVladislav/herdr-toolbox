@@ -125,7 +125,6 @@ function askToClose(rec, cancel, after = []) {
   openOverlay({
     mod: "gitview-ask",
     kind: "dialog",
-    modal: true,
     width: 440,
     height: 180,
     props: {

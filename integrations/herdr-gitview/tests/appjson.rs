@@ -728,6 +728,134 @@ fn status_names_heads_commit_and_branch_as_git_has_them() {
 }
 
 #[test]
+fn expands_only_the_requested_context_folds_and_updates_the_hash() {
+    let repo = fixture("json-expand-fold");
+    let d = &repo.dir;
+    let old: String = (1..=90).map(|i| format!("line {i}\n")).collect();
+    write(d, "fold.txt", &old);
+    common::git(d, &["add", "fold.txt"]);
+    common::git(d, &["commit", "-qm", "unchanged file"]);
+    write(
+        d,
+        "fold.txt",
+        &old.replace("line 25\n", "first change\n")
+            .replace("line 65\n", "second change\n"),
+    );
+    let base_args = ["diff", "--path", "fold.txt"];
+    let baseline = gv(d, &base_args);
+    let folds = |v: &Value| -> Vec<Value> {
+        v["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["k"] == "fold")
+            .map(|row| row["fold"].clone())
+            .collect()
+    };
+    let original = folds(&baseline);
+    assert_eq!(original.len(), 3);
+    let middle = original[1]
+        .as_array()
+        .expect("fold identifies its new-file line range");
+    let first = middle[0].as_u64().unwrap();
+    let last = middle[1].as_u64().unwrap();
+    for size in [10, 20] {
+        let prefix = format!("[[{first},{}]]", first + size - 1);
+        let partial = gv(
+            d,
+            &["diff", "--path", "fold.txt", "--expand-folds", &prefix],
+        );
+        assert_eq!(
+            folds(&partial),
+            [
+                original[0].clone(),
+                serde_json::json!([first + size, last]),
+                original[2].clone()
+            ]
+        );
+        assert_ne!(partial["hash"], baseline["hash"]);
+        let shown = partial["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["n"].as_u64())
+            .filter(|&n| (first..=last).contains(&n))
+            .collect::<Vec<_>>();
+        assert_eq!(shown, (first..first + size).collect::<Vec<_>>());
+    }
+    let suffix = format!("[[{},{}]]", last - 9, last);
+    let partial = gv(
+        d,
+        &["diff", "--path", "fold.txt", "--expand-folds", &suffix],
+    );
+    assert_eq!(
+        folds(&partial),
+        [
+            original[0].clone(),
+            serde_json::json!([first, last - 10]),
+            original[2].clone()
+        ]
+    );
+    let shown = |v: &Value| {
+        v["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["n"].as_u64())
+            .filter(|&n| (first..=last).contains(&n))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shown(&partial), (last - 9..=last).collect::<Vec<_>>());
+    let both = format!("[[{first},{}],[{},{}]]", first + 9, last - 9, last);
+    let partial = gv(d, &["diff", "--path", "fold.txt", "--expand-folds", &both]);
+    assert_eq!(
+        folds(&partial),
+        [
+            original[0].clone(),
+            serde_json::json!([first + 10, last - 10]),
+            original[2].clone()
+        ]
+    );
+    assert_eq!(
+        shown(&partial),
+        (first..first + 10)
+            .chain(last - 9..=last)
+            .collect::<Vec<_>>()
+    );
+    let arg = format!("[{}]", original[1]);
+    let expanded = gv(
+        d,
+        &[
+            "diff",
+            "--path",
+            "fold.txt",
+            "--expand-folds",
+            &arg,
+            "--unless",
+            baseline["hash"].as_str().unwrap(),
+        ],
+    );
+    assert_ne!(expanded["hash"], baseline["hash"]);
+    assert_eq!(folds(&expanded), [original[0].clone(), original[2].clone()]);
+    let rows = expanded["rows"].as_array().unwrap();
+    assert!(rows.iter().any(|r| r["n"] == first && r["k"] == "ctx"));
+    assert!(rows.iter().any(|r| r["n"] == last && r["k"] == "ctx"));
+    let same = gv(
+        d,
+        &[
+            "diff",
+            "--path",
+            "fold.txt",
+            "--expand-folds",
+            &arg,
+            "--unless",
+            expanded["hash"].as_str().unwrap(),
+        ],
+    );
+    assert_eq!(same["same"], true);
+}
+
+#[test]
 fn every_row_sent_of_a_huge_diff_has_its_syntax_colors() {
     let repo = fixture("json-huge");
     let d = &repo.dir;

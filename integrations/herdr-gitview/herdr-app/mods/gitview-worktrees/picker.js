@@ -23,20 +23,11 @@ export async function snapshot(exec,src) {
   return {repo:await common(exec,src.on,src.cwd), rows:await list(exec,src.on,src.cwd)};
 }
 
-export async function apply({exec,hc,current}, src, repo, path) {
-  const validate = async () => {
-    const r = await hc(["get",src.terminal,"--json"]);
-    const t = r.code === 0 && JSON.parse(r.stdout);
-    const pin = t?.labels?.["gitview.pinnedWorktree"] || null;
-    const checkout = pin || t?.labels?.["gitview.worktree"] || null;
-    if (t?.state !== "live" || checkout !== (src.worktree || null) || Boolean(pin) !== Boolean(src.pinned) || !current()) throw new Error("Source changed. Reopen the picker.");
-  };
+export async function apply({exec,hc}, src, repo, path) {
   if (!src?.terminal || (src.terminal.includes("/") ? src.terminal.split("/")[0] : null) !== (src.on || null)) throw new Error("No matching source terminal");
-  await validate();
   if (path !== null) {
     if (!repo || await common(exec,src.on,src.cwd) !== repo || !(await list(exec,src.on,src.cwd)).some(row => row.path === path) || await common(exec,src.on,path) !== repo || line(await git(exec,src.on,path,["rev-parse","--show-toplevel"])) !== path) throw new Error("Worktree changed. Reopen the picker.");
   }
-  await validate();
   const r = await hc(["label",src.terminal,"gitview.pinnedWorktree=" + (path ?? "")]);
   if (r.code !== 0) throw new Error(r.stderr || "Could not update worktree pin");
 }

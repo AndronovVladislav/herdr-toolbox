@@ -944,7 +944,7 @@ export default class GitList extends View {
   pickWorktree() {
     const source = this.context();
     if (!source.terminal || (!source.cwd && !source.pinned)) return this.flash.set(source.problem || "Select a source terminal first");
-    openOverlay({mod:"gitview-worktrees", kind:"dialog", modal:true, width:590, height:400, props:{source}});
+    openOverlay({mod:"gitview-worktrees", kind:"dialog", width:590, height:400, props:{source}});
   }
 
   toggleScope(cx) {

@@ -31,8 +31,13 @@ def test_bundle__distributable__includes_license_source_and_installer(bundle: Pa
             assert member is not None
             assert member.read() == (GITVIEW / relative).read_bytes()
 
-        linked = archive.getmember(f"{BUNDLE}/herdr-app/mods/gitview-ask/engine.js")
-        assert linked.isfile()
+        for relative in (
+            "gitview-ask/engine.js",
+            "gitview-close-tab/close.js",
+            "gitview-close-tab/tab-groups.js",
+            "gitview-tab/tab-groups.js",
+        ):
+            assert archive.getmember(f"{BUNDLE}/herdr-app/mods/{relative}").isfile()
         assert archive.getmember(f"{BUNDLE}/bin/herdr-gitview").mode & 0o111
 
 

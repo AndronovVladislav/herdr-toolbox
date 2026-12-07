@@ -1,6 +1,6 @@
 import { View, div } from "gpui-kit";
 import { v_flex, Input, InputState, ScrollHandle } from "gpui-base";
-import { checking, closeOverlay, exec, focused, hc, panes, props, shared, theme } from "herdr";
+import { checking, closeOverlay, exec, hc, props, theme } from "herdr";
 import { snapshot, apply } from "./picker.js";
 
 const KEYS = { escape: "dismiss", up: "up", down: "down", enter: "accept" };
@@ -29,24 +29,11 @@ export default class Worktrees extends View {
     const q = this.input.value().trim().toLowerCase();
     return [{path:null,name:"Следовать за сессией"}, ...this.rows].filter(r => (r.name+" "+(r.path || "")).toLowerCase().includes(q));
   }
-  current() {
-    const s=this.source, f=focused();
-    if (f?.tab !== s.tab || f.space !== s.space) return false;
-    const ps=panes();
-    const paneCwd=ps.find(p => p.terminal === s.terminal)?.cwd;
-    if (!s.worktree && paneCwd && paneCwd !== s.sourceCwd) return false;
-    if (shared("gitview.own")?.[s.space] === s.tab) {
-      const saved=shared("gitview.ownSource")?.[s.space];
-      return saved?.tab !== s.tab || saved.location?.terminal === s.terminal;
-    }
-    const terminal=ps.find(p => p.tab === s.tab && p.pane === f.pane)?.terminal || f.terminal;
-    return !terminal || terminal === s.terminal;
-  }
   async choose(row,cx) {
     if (!row || this.busy || this.loading || !this.source) return;
     this.busy=true; cx.notify();
     cx.spawn(async task => {
-      try { await apply({exec,hc,current:()=>this.current()},this.source,this.repo,row.path); closeOverlay(this.overlay); }
+      try { await apply({exec,hc},this.source,this.repo,row.path); closeOverlay(this.overlay); }
       catch(e) { this.error=String(e.message || e); }
       finally { this.busy=false; task.notify(); }
     });
