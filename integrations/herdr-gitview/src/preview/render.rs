@@ -113,7 +113,74 @@ pub struct DiffDoc {
     pub binary: bool,
 }
 
+fn fold_range(lines: &[Row]) -> Option<(u32, u32)> {
+    match (lines.first()?, lines.last()?) {
+        (Row::Context { new_no: start, .. }, Row::Context { new_no: end, .. }) => {
+            Some((*start, *end))
+        }
+        _ => None,
+    }
+}
+
 impl DiffDoc {
+    /// New-file line range hidden by a rendered fold.
+    pub fn fold_range_at(&self, line: usize) -> Option<(u32, u32)> {
+        match self.rows.get(*self.line_rows.get(line)?)? {
+            Row::Fold { lines } => fold_range(lines),
+            _ => None,
+        }
+    }
+
+    /// Reveal requested ranges inside each fold, leaving the gaps folded.
+    pub fn expand_folds(&mut self, ranges: &std::collections::BTreeSet<(u32, u32)>) {
+        if ranges.is_empty() {
+            return;
+        }
+        let mut rows = Vec::new();
+        for row in std::mem::take(&mut self.rows) {
+            match row {
+                Row::Fold { lines } => {
+                    let Some((first, last)) = fold_range(&lines) else {
+                        rows.push(Row::Fold { lines });
+                        continue;
+                    };
+                    let mut pos = u64::from(first);
+                    let mut lines = lines.into_iter();
+                    for &(start, end) in ranges.range((first, 0)..=(last, u32::MAX)) {
+                        if end < start || end > last || u64::from(end) < pos {
+                            continue;
+                        }
+                        let start = u64::from(start).max(pos);
+                        if start > pos {
+                            rows.push(Row::Fold {
+                                lines: lines.by_ref().take((start - pos) as usize).collect(),
+                            });
+                        }
+                        pos = u64::from(end) + 1;
+                        rows.extend(lines.by_ref().take((pos - start) as usize));
+                    }
+                    if lines.len() > 0 {
+                        rows.push(Row::Fold {
+                            lines: lines.collect(),
+                        });
+                    }
+                }
+                row => rows.push(row),
+            }
+        }
+        self.rows = rows;
+        self.rebuild();
+    }
+
+    pub fn color_within(&mut self, hl: &Highlighter, rows: usize) {
+        if let Some(h) = self
+            .highlight_job_within(rows)
+            .and_then(|job| job.run(hl, &mut || true))
+        {
+            self.apply_highlights(&h);
+        }
+    }
+
     /// `(old_no, new_no)` of a rendered line (None for folds/out of range).
     pub fn numbers_of_line(&self, line: usize) -> Option<(Option<u32>, Option<u32>)> {
         let row = self.rows.get(*self.line_rows.get(line)?)?;
@@ -372,12 +439,7 @@ pub fn build_within(
     rows: usize,
 ) -> DiffDoc {
     let mut doc = build_plain(path, old, new, hl, theme, context_lines, tab_width);
-    if let Some(h) = doc
-        .highlight_job_within(rows)
-        .and_then(|job| job.run(hl, &mut || true))
-    {
-        doc.apply_highlights(&h);
-    }
+    doc.color_within(hl, rows);
     doc
 }
 

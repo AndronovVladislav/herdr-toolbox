@@ -9,6 +9,7 @@ import { iconButton, noteLines } from "./chrome.js";
 import { unzoom } from "./zoom.js";
 
 export const ROW = 18;
+export const foldBatch = ([first, last]) => Math.min(10, last - first + 1);
 const NOTE_LINE = 16;
 export const COMPOSER = 104;
 
@@ -208,6 +209,57 @@ export async function widestColumns(rows, pause, current) {
   return max;
 }
 
+// Each continuation keeps the original row index and styles. Repeat the
+// width of the gutter, not its number or change marker.
+export function* wrapLine(row, columns, side) {
+  const spans = row.s;
+  const gutter = spans.findIndex(([, fg]) => fg === "@gutter");
+  if (gutter < 0) { yield spans; return; }
+  const prefix = spans.slice(0, gutter + 1).map(([text, fg, bg], i) => [
+    i === gutter && side === "left" && row.k === "ctx" ? ` ${String(row.o).padStart(4)} ` : text, fg, bg,
+  ]);
+  const indent = prefix.reduce((n, [text]) => n + displayColumns(text), 0);
+  const limit = Math.max(columns, indent + 2);
+  let line = prefix, used = indent;
+  for (const [text, fg, bg] of spans.slice(gutter + 1)) {
+    let start = 0, end = 0;
+    for (const ch of text) {
+      const cp = ch.codePointAt(0);
+      const cells = cp < 128 ? 1 : /[\p{Mark}\u200d]/u.test(ch) ? 0 : glyphColumns(cp);
+      if (used + cells > limit) {
+        if (end > start) line.push([text.slice(start, end), fg, bg]);
+        yield line;
+        line = [[" ".repeat(indent), null, null]];
+        start = end;
+        used = indent;
+      }
+      used += cells;
+      end += ch.length;
+    }
+    if (end > start) line.push([text.slice(start, end), fg, bg]);
+  }
+  yield line;
+}
+
+// Split pairs stay aligned: a shorter cell leaves space in the remaining
+// fragments of its pair. Notes, folds and the composer still appear once.
+export function* wrapDisplay(display, rows, columns) {
+  for (const item of display) {
+    if (item.pair) {
+      const left = item.left === null ? null : wrapLine(rows[item.left], columns, "left");
+      const right = item.right === null ? null : wrapLine(rows[item.right], columns, "right");
+      for (let part = 0; ; part++) {
+        const a = left?.next(), b = right?.next();
+        if ((!a || a.done) && (!b || b.done)) break;
+        yield { ...item, part, leftSpans: a?.value ?? [], rightSpans: b?.value ?? [] };
+      }
+    } else if (item.row && item.row.k !== "fold") {
+      let part = 0;
+      for (const spans of wrapLine(item.row, columns)) yield { ...item, part: part++, spans };
+    } else yield item;
+  }
+}
+
 // ctx: {t, cursor, selection: [a, b] | null, focused, composer (TextareaState),
 // pending (the note being written), offsetX (sideways offset px),
 // onDown(index, event, cx), onMove(index, cx), onEditNote(note, cx), onDeleteNote(note, cx)}
@@ -220,27 +272,26 @@ export function renderRow(item, ctx) {
     const cell = (side) => {
       const i = item[side];
       const box = div().flex_1().min_w(0).h(ROW).overflow_hidden();
-      return i === null ? box : box.child(codeRow(ctx.rows[i], i, ctx, side));
+      return i === null ? box : box.child(codeRow(ctx.rows[i], i, ctx, side, item[`${side}Spans`], item.part));
     };
     return h_flex().w_full().h(ROW).child(cell("left")).child(div().w(1).h(ROW).flex_none().bg(t.border)).child(cell("right"));
   }
-  return codeRow(item.row, item.index, ctx, null);
+  return codeRow(item.row, item.index, ctx, null, item.spans, item.part);
 }
 
-function codeRow(row, index, ctx, side) {
+function codeRow(row, index, ctx, side, spans = row.s, part = 0) {
   const { t } = ctx;
   const selected = ctx.selectedIndices ? ctx.selectedIndices.has(index) && (!side || side === ctx.activeSide)
     : ctx.selection && index >= ctx.selection[0] && index <= ctx.selection[1];
   const cursor = index === ctx.cursor && (!side || side === ctx.cursorSide) ? cursorTint(t, ctx.focused) : null;
   const offset = ctx.offsetX ?? 0;
-  return h_flex()
-    .id(`d${index}${side ?? ""}`)
+  const element = h_flex()
+    .id(`d${index}${side ?? ""}${part ? `-wrap${part}` : ""}`)
     .relative()
     .w_full()
     .h(ROW)
     .flex_none()
     .overflow_hidden()
-    .when(row.k === "fold", (e) => e.cursor_pointer())
     .when(Boolean(row.bg), (e) => e.bg(color(row.bg, t)))
     .when(selected, (e) => e.bg(t.selection))
     // The cursor: a faint wash of the text colour over the whole row (on top
@@ -251,8 +302,20 @@ function codeRow(row, index, ctx, side) {
     .when(Boolean(cursor), (e) =>
       e
         .child(div().absolute().inset_0().bg(cursor))
-        .child(div().absolute().top_0().bottom_0().left_0().w(2).bg(ctx.focused ? t.accent : t.dim)))
-    .on_mouse_down("left", (e, cx) => ctx.onDown(index, e, cx, side))
+        .child(div().absolute().top_0().bottom_0().left_0().w(2).bg(ctx.focused ? t.accent : t.dim)));
+  if (row.fold) {
+    const [first, last] = row.fold;
+    const count = foldBatch(row.fold);
+    const action = (edge, arrow) => div().id(`fold-${edge}-${index}`).flex_none().px(5)
+      .cursor_pointer().text_color(t.accent).child(arrow).tooltip(`Reveal ${edge} ${count} lines`)
+      .on_mouse_down("left", (e, cx) => ctx.onDown(index, e, cx, side, edge));
+    return element.items_center().gap(4).px(8)
+      .when(last - first + 1 > count, (e) => e.child(action("first", "↑")).child(action("last", "↓")))
+      .child(div().id(`fold-label-${index}`).flex_1().min_w(0).cursor_pointer().truncate().text_color(t.dim)
+        .child(`${last - first + 1} unchanged lines`)
+        .on_mouse_down("left", (e, cx) => ctx.onDown(index, e, cx, side, "last")));
+  }
+  return element.on_mouse_down("left", (e, cx) => ctx.onDown(index, e, cx, side))
     .on_mouse_move((_e, cx) => ctx.onMove(index, cx))
     // The text sits in a layer pushed left by the sideways offset, so the
     // tail of a line wider than the pane comes into view; the row clips it.
@@ -266,7 +329,7 @@ function codeRow(row, index, ctx, side) {
         .left(-offset)
         .items_center()
         .children(
-          row.s.map(([text, fg, bg]) => {
+          spans.map(([text, fg, bg]) => {
             // A span tinted like its row is painted once: twice would stack the
             // translucent tint (darker boxes behind the text).
             const own = Boolean(bg) && !selected && bg !== row.bg;

@@ -4,8 +4,33 @@ import { world, reset } from "./stub.mjs";
 const { TextareaState } = await import("gpui-base");
 import { test } from "node:test";
 import assert from "node:assert/strict";
-const { displayRows, displayColumns, widestColumns } = await import("../mods/gitview-diff/diffview.js");
+const { displayRows, displayColumns, widestColumns, containsIndex, wrapLine, wrapDisplay } = await import("../mods/gitview-diff/diffview.js");
 const { default: GitDiff } = await import("../mods/gitview-diff/main.js");
+
+test("fold clicks default to the last ten; either edge can reveal more without affecting other folds", () => {
+  const view = new GitDiff();
+  view.view = view.diffView = { root: "/repo", path: "fold.txt" };
+  view.diff = { rows: [{ k: "fold", fold: [1, 21] }, { k: "ctx", n: 22 }, { k: "fold", fold: [26, 65] }] };
+  view.expanded = [];
+  view.cursor = 2;
+  view.focusHere = () => {};
+  view.flash = { clear() {} };
+  const requests = [];
+  view.loadDiff = (_cx, { foldLine }) => requests.push([foldLine, ...view.expanded]);
+  view.down(2, {}, {});
+  view.enterKey({}); // Ignore a second click on an obsolete fold while loading.
+  assert.deepEqual(requests, [[56, [56, 65]]]);
+  view.down(0, {}, {}, null, "first");
+  assert.deepEqual(requests[1], [1, [56, 65], [1, 10]]);
+  view.diff.rows[2] = { k: "fold", fold: [26, 55] };
+  view.cursor = 2;
+  view.enterKey({}); // Show the next ten from the bottom.
+  assert.deepEqual(requests[2], [46, [1, 10], [46, 65]]);
+  view.diff.rows[2] = { k: "fold", fold: [36, 45] };
+  view.expanded.push([26, 35]);
+  view.down(2, {}, {}, null, "first");
+  assert.deepEqual(requests[3], [36, [1, 10], [26, 65]]);
+});
 
 test("o opens the project and shown file without handing off the diff pane", async () => {
   reset();
@@ -196,4 +221,125 @@ test("a diff the engine cut ends with a row saying so", () => {
   const out = displayRows({ rows, truncated: true }, [], null);
   assert.deepEqual(out.at(-1), { cut: 4 });
   assert.equal(displayRows({ rows }, [], null).some((x) => x.cut), false);
+});
+
+
+test("soft wrap repeats gutter spacing, not numbers, and keeps Unicode and span colors", () => {
+  const row = { k: "ctx", o: 7, n: 42, s: [["   42 ", "@gutter"], ["a🙂b", "red", "@del_emph"], ["é中 ", "green"]] };
+  const parts = [...wrapLine(row, 9, "left")];
+  assert.deepEqual(parts, [
+    [["    7 ", "@gutter", undefined], ["a🙂", "red", "@del_emph"]],
+    [["      ", null, null], ["b", "red", "@del_emph"], ["é", "green", undefined]],
+    [["      ", null, null], ["中 ", "green", undefined]],
+  ]);
+});
+
+
+test("split wrap aligns paired rows without duplicating notes or changing their anchors", () => {
+  const rows = ["abcdef", "ok"].map((text, i) => ({ k: "ctx", o: i+1, s: [["    1 ", "@gutter"], [text, "red"]] }));
+  const pair = { pair: true, left: 0, right: 1 }, card = { note: { text: "review" } }, composer = { composer: true };
+  const out = [...wrapDisplay([pair, card, composer], rows, 8)];
+  assert.equal(out.length, 5);
+  assert.deepEqual(out.slice(0, 3).map(p => p.leftSpans.at(-1)[0]), ["ab", "cd", "ef"]);
+  assert.deepEqual(out[1].rightSpans, []);
+  assert.ok(out.slice(0, 3).every(item => containsIndex(item, 0) && containsIndex(item, 1)));
+  assert.deepEqual(out.slice(3), [card, composer]);
+});
+
+
+test("wrapping a long line yields and a resize discards the superseded result", async () => {
+  const view = new GitDiff();
+  const row = { k: "ctx", s: [["    1 ", "@gutter"], ["a".repeat(2400), "red"]] };
+  Object.assign(view, { softWrap: true, scroll: { vw: 64 }, col: 7, diff: { rows: [row] }, baseDisplay: [{ row, index: 0 }] });
+  const jobs = [];
+  const cx = { spawn(job) { jobs.push(job); } };
+  let release;
+  view.requestWrap(cx);
+  const stale = view.wrapRequest;
+  const paused = jobs.shift()({ sleep: () => new Promise(resolve => { release = resolve; }), notify: () => assert.fail("stale layout") });
+  assert.equal(typeof release, "function");
+  view.scroll.vw = 800;
+  view.requestWrap(cx);
+  release();
+  await paused;
+  assert.equal(stale.display, undefined);
+  await jobs.shift()({ sleep: async () => {}, notify() {} });
+  assert.ok(view.wrapRequest.display.length < 100);
+});
+
+
+test("a page can scroll within one wrapped source line", async () => {
+  const { Scroller } = await import("../mods/gitview-diff/scroller.js");
+  const view = new GitDiff();
+  view.softWrap = true;
+  view.scroll = new Scroller("test");
+  view.scroll.height = 90;
+  view.display = Array.from({ length: 20 }, (_, part) => ({ index: 2, part })).concat([{ index: 3 }]);
+  view.scroll.measure(view.display.map(() => 18));
+  view.publishCursor = () => {};
+  view.movePage(1);
+  assert.equal(view.scroll.top, 54);
+  assert.equal(view.cursor, 2);
+  view.movePage(-1);
+  assert.equal(view.scroll.top, 0);
+});
+
+
+function selectionView(rows, { split = false, cursor = 1, side = 'right' } = {}) {
+  const view = new GitDiff();
+  view.view = view.diffView = { root: '/repo', path: 'demo.txt' };
+  Object.assign(view, { diff: {rows}, split, cursor, side, anchor: null, publishCursor() {} });
+  return view;
+}
+const shiftArrow = key => ({ key, modifiers: { shift: true } });
+
+test('Shift+arrows extend and shrink the selection around the initial line', () => {
+  const view = selectionView(Array.from({length: 5}, (_, n) => ({ k: 'ctx', n: n + 1 })));
+  assert.equal(view.key(shiftArrow('down'), {}), true);
+  assert.deepEqual(view.selection(), [1, 2]);
+  view.key(shiftArrow('down'), {});
+  assert.deepEqual(view.selection(), [1, 3]);
+  view.key(shiftArrow('up'), {});
+  assert.deepEqual(view.selection(), [1, 2]);
+  view.key({ key: 'escape' }, {});
+  assert.equal(view.selection(), null);
+});
+
+
+test('the first unshifted key clears Shift selection without swallowing the key', () => {
+  const view = selectionView(Array.from({length: 5}, () => ({k:'ctx'})));
+  view.key(shiftArrow('down'), {});
+  view.key({ key: 'down' }, {});
+  assert.equal(view.cursor, 3);
+  assert.equal(view.selection(), null);
+  view.key(shiftArrow('up'), {});
+  assert.deepEqual(view.selection(), [2, 3]);
+  let redraws = 0;
+  assert.equal(view.key({ key: 'q' }, { notify() { redraws++; } }), false);
+  assert.equal(view.selection(), null);
+  assert.equal(redraws, 1);
+});
+
+
+test('a uses the Shift selection before clearing it; v still supports unshifted movement', () => {
+  const view = selectionView(Array.from({length: 5}, () => ({k:'ctx'})));
+  let range;
+  view.annotate = () => { range = view.selection(); };
+  view.key(shiftArrow('down'), {});
+  view.key({ key: 'a' }, {});
+  assert.deepEqual(range, [1, 2]);
+  assert.equal(view.selection(), null);
+  view.key({ key: 'v' }, {});
+  view.key({ key: 'down' }, {});
+  assert.deepEqual(view.selection(), [2, 3]);
+});
+
+
+test('Shift+arrows select only the starting side of a split diff and do not capture composer input', () => {
+  const view = selectionView([{k:'ctx'}, {k:'del'}, {k:'add'}, {k:'ctx'}], {split: true, side: 'left'});
+  view.key(shiftArrow('down'), {});
+  assert.deepEqual([...view.splitSelection()], [1, 3]);
+  view.pendingNote = {};
+  assert.equal(view.key(shiftArrow('up'), {}), false);
+  assert.equal(view.cursor, 3);
 });

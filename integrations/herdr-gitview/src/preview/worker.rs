@@ -390,9 +390,10 @@ pub fn build_doc(
     old: &str,
     new: &str,
     rows: usize,
+    expanded: &std::collections::BTreeSet<(u32, u32)>,
 ) -> render::DiffDoc {
     let hl = crate::preview::highlight::Highlighter::new(cfg.theme);
-    render::build_within(
+    let mut doc = render::build_plain(
         &req.file,
         old,
         new,
@@ -400,8 +401,10 @@ pub fn build_doc(
         cfg.theme,
         cfg.context_lines,
         cfg.tab_width,
-        rows,
-    )
+    );
+    doc.expand_folds(expanded);
+    doc.color_within(&hl, rows);
+    doc
 }
 
 /// Read both sides of `req` — every git side in a single `cat-file` call —

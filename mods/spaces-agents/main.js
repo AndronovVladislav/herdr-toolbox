@@ -5,23 +5,44 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { spaces, machines, panes, agents, terminals, focused, nextCommand, checking, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout } from "herdr";
+import { appHome, home, notify, spaces, machines, panes, agents, terminals, focused, nextCommand, checking, run, openOverlay, props, exec, hc, theme, shared, setShared, watchFolder, window, layout } from "herdr";
+import { newTabInGroup } from "./group-new-tab.js";
+import { piSessionName } from "./pi-session-name.js";
 
-import { STASH, tabGroups } from "./tab-groups.js";
+import { STASH } from "./tab-groups.js";
+import { AGENT_GROUPS, ensureStashGroup, groupRows, groupState, groupTree, inStashGroup, migrateGroups, removeEmptyStash, stashGroup } from "./agent-groups.js";
+import { GroupMenu } from "./group-menu.js";
 
 const FOLDED_STASH = "spaces-agents.folded-stash";
 
 export function agentName(a) {
-  return a.pane_name || a.program?.name || a.app || a.address;
+  return a.sessionDisplayName || a.pane_name || a.program?.name || a.app || a.address;
+}
+function sidebarAgents() {
+  const byPane = new Map(panes().map(p => [p.pane, p]));
+  return agents().map(a => ({ ...a, sessionDisplayName: piSessionName(byPane.get(a.pane)) }));
 }
 export function agentsForSpace(list, all, space) {
   const children = new Set(all.filter(t => t.parent).map(t => t.address));
   return list.filter(a => a.space === space && !children.has(a.address)).sort((a, b) => agentName(a).localeCompare(agentName(b)));
 }
-export function agentOrder(rows, list, all) {
+const sidebarGroupRows = (state, members) => Array.from(groupRows(groupTree(state, members)));
+
+export function agentOrder(rows, list, all, saved, hidden = () => false) {
   const names = [...new Set(rows.map(r => r.w.machine).filter(Boolean))].sort();
-  return [null, ...names].flatMap(machine => rows.filter(r => (r.w.machine ?? null) === machine)
-    .flatMap(r => agentsForSpace(list, all, r.w.id).map(a => a.address)));
+  return [null, ...names].flatMap(machine => rows.filter(r => (r.w.machine ?? null) === machine && !hidden(r.w))
+    .flatMap(r => sidebarGroupRows(groupState(saved, r.w.id), agentsForSpace(list, all, r.w.id))
+      .flatMap(({ members }) => (members ?? []).map(a => a.address))));
+}
+
+async function createGroupedTab(args) {
+  const local = `${home()}/.local/bin/herdr-app`;
+  const mac = "/Applications/Herdr.app/Contents/MacOS/Herdr";
+  const installed = async path => (await exec("test", ["-x", path], { timeout: 2000 })).code === 0;
+  const app = await installed(local) ? local : await installed(mac) ? mac : "herdr-app";
+  const result = await exec("env", [`HERDR_APP_HOME=${appHome()}`, app, "do", "tab.new", JSON.stringify(args)], { timeout: 15000 });
+  if (result.code !== 0) throw new Error(result.stderr.trim() || result.stdout.trim() || "Could not open a new tab.");
+  return JSON.parse(result.stdout);
 }
 
 function find(node, id) {
@@ -39,7 +60,7 @@ const narrow = () => (find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
 // Where a space is now: its first terminal's live folder, else where it was made.
 // `ps`: panes(), read once by the caller (each read copies every pane).
 function place(s, ps) {
-  const tabs = new Set(tabGroups(s, shared).visible.map(c => c.id));
+  const tabs = new Set((s.tabs ?? []).map(c => c.id));
   return ps.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
 }
 const rowHeight = ({ tree }) => (tree ? 28 : 30);
@@ -81,6 +102,11 @@ export function tone(t, status) {
 
 export default class Spaces extends View {
   init(_props, cx) {
+    const p = props();
+    if (p?.agentGroupMenu) {
+      this.groupEditor = new GroupMenu(p.agentGroupMenu, p.overlay, cx);
+      return;
+    }
     this.git = {}; // where() -> { name, branch, repo, linked }, null: not a repo
     this.checked = {}; // where() -> when it was last looked at
     this.unsure = new Set(); // where()s git couldn't answer for (a machine away)
@@ -105,20 +131,33 @@ export default class Spaces extends View {
     } catch { this.reconnecting = {}; }
     try { this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]")); } catch { this.folded = new Set(); }
     try { this.foldedAgents = new Set(JSON.parse(localStorage.getItem("spaces-agents.folded") ?? "[]")); } catch { this.foldedAgents = new Set(); }
-    try { this.foldedStash = new Set(JSON.parse(localStorage.getItem(FOLDED_STASH) ?? "[]")); } catch { this.foldedStash = new Set(); }
+    if (!checking()) {
+      let folded = new Set();
+      try { folded = new Set(JSON.parse(localStorage.getItem(FOLDED_STASH) ?? "[]")); } catch {}
+      const migrated = migrateGroups(shared(AGENT_GROUPS) ?? {}, shared(STASH) ?? {}, folded);
+      if (migrated) {
+        setShared(AGENT_GROUPS, migrated);
+        setShared(STASH, {});
+      }
+    }
     this.refreshMachines(cx);
     if (!checking()) cx.spawn(async cx => {
       for (;;) {
         const command = await nextCommand();
+        if (command === "new-tab") {
+          try { await newTabInGroup({ spaces, shared, setShared, run, create: createGroupedTab }); }
+          catch (error) { notify({ title: "Herdr", body: String(error.message ?? error), level: "error" }); }
+          continue;
+        }
         if (command === "stash" || command === "restore") {
           const f = focused();
           if (f?.tab) this.stashTab(f.space,f.tab,command === "stash");
           continue;
         }
         if (command !== "next" && command !== "prev") continue;
-        const sp = spaces(), away = tabGroups(sp.find(s => s.active), shared).away;
-        const visible = agents().filter(a => tabGroups(sp.find(s => s.id === a.space), shared).hidden(a.tab) === away);
-        const order = agentOrder(this.ordered(), visible, terminals());
+        const order = agentOrder(this.ordered(), sidebarAgents(), terminals(), shared(AGENT_GROUPS), s =>
+          this.foldedAgents.has(s.id) || this.folded.has(s.machine ?? null) ||
+          Boolean(s.machine && (this.reconnecting[s.machine] || this.rebuilt(this.machines.find(m => m.name === s.machine)))));
         if (!order.length) continue;
         const index = order.indexOf(focused()?.agent);
         const next = index < 0 ? (command === "next" ? 0 : order.length - 1)
@@ -135,6 +174,16 @@ export default class Spaces extends View {
   checkNew(cx) {
     const now = Date.now();
     const sp = spaces();
+    const all = shared(AGENT_GROUPS);
+    if (!checking() && all) {
+      let updated = null;
+      const ready = new Set(machines().filter(m => m.layout === "ready").map(m => m.name));
+      for (const space of sp) if (all[space.id] && (!space.machine || ready.has(space.machine))) {
+        const state = groupState(all, space.id);
+        if (removeEmptyStash(state, space.tabs)) (updated ??= { ...all })[space.id] = state;
+      }
+      if (updated) setShared(AGENT_GROUPS, updated);
+    }
     for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
     const due = this.due(now, sp, panes());
     if (due.size) this.refreshGit(due, cx);
@@ -323,24 +372,38 @@ export default class Spaces extends View {
   stashTab(spaceId, tabId, putAway) {
     const space = spaces().find(s => s.id === spaceId);
     if (!space?.tabs.some(t => t.id === tabId)) return;
-    const groups = tabGroups(space, shared);
-    if (tabId === groups.review || groups.hidden(tabId) === putAway) return;
-    const saved = {...(shared(STASH) || {})};
-    for (const [id, owner] of Object.entries(saved)) {
-      if (owner === spaceId && !space.tabs.some(t => t.id === id)) delete saved[id];
-    }
-    if (putAway) saved[tabId] = spaceId; else delete saved[tabId];
+    if (shared("gitview.own")?.[spaceId] === tabId) return;
+    const all = shared(AGENT_GROUPS) ?? {}, state = groupState(all, spaceId);
+    const group = putAway ? ensureStashGroup(state) : stashGroup(state);
+    if (!group || inStashGroup(state, tabId, group) === putAway) return;
+    state.tabs = { ...state.tabs };
+    if (putAway) state.tabs[tabId] = group.id;
+    else delete state.tabs[tabId];
+    removeEmptyStash(state, space.tabs);
     this.hoverAgent = null;
-    setShared(STASH, saved);
-    if (putAway && space.active && groups.current === tabId) {
-      const next = space.tabs.find(t => !t.settled && t.id !== groups.review && saved[t.id] !== spaceId);
-      if (next) run("tab.select", {id:next.id});
-    }
+    setShared(AGENT_GROUPS, { ...all, [spaceId]: state });
   }
 
-  menu(tab, target) {
+  groupMenu(options) {
+    openOverlay({ mod: "spaces-agents", kind: "dialog", modal: false, width: 380, height: options.tab ? 300 : 180,
+      props: { agentGroupMenu: options } });
+  }
+
+  toggleGroup(space, group, cx) {
+    const all = shared(AGENT_GROUPS) ?? {}, state = groupState(all, space);
+    state.groups = state.groups.map(g => g.id === group ? { ...g, folded: !g.folded } : g);
+    setShared(AGENT_GROUPS, { ...all, [space]: state });
+    cx.notify();
+  }
+
+  menu(tab, target, agentGroupMenu) {
+    const menuMod = props()?.menuMod;
+    if (!menuMod && agentGroupMenu) {
+      this.groupMenu({ ...agentGroupMenu, native: { tab, target } });
+      return;
+    }
     // A popup is as tall as its items; height is only the most.
-    openOverlay({ mod: "menu", kind: "popup", width: 200, height: 260, props: { tab, target } });
+    openOverlay({ mod: menuMod ?? "menu", kind: "popup", width: agentGroupMenu ? 260 : 200, height: agentGroupMenu ? 340 : 260, props: { tab, target, agentGroupMenu } });
   }
 
   orderingDue(now) {
@@ -391,16 +454,19 @@ export default class Spaces extends View {
   // The rows, under a header per machine once one isn't this computer.
   grouped(t, collapsed) {
     const rows = this.ordered();
-    const list = agents(), all = terminals();
+    const list = sidebarAgents(), all = terminals();
     const focus = focused();
     const draw = (r) => {
       if (collapsed) return this.compact(r, t);
       const members = agentsForSpace(list, all, r.w.id);
       const open = !this.foldedAgents.has(r.w.id);
       const activeAgent = r.w.active && focus?.space === r.w.id ? focus.agent : null;
-      const groups = tabGroups(r.w,shared);
-      const agentRow = (a,index,group) =>
-        h_flex().id(`agent-${a.address}`).relative().h(26).pl(r.tree ? 48 : 26).pr(8).gap(8)
+      const review = shared("gitview.own")?.[r.w.id];
+      const groupData = groupState(shared(AGENT_GROUPS), r.w.id);
+      const quickGroup = stashGroup(groupData);
+      const indent = depth => Math.min(depth, 10) * 11;
+      const agentRow = (a,index,group,depth) =>
+        h_flex().id(`agent-${a.address}`).relative().h(26).pl((r.tree ? 48 : 26) + indent(depth)).pr(8).gap(8)
           .items_center().rounded(7)
           .cursor_pointer()
           .on_hover((over,cx) => {
@@ -411,42 +477,41 @@ export default class Spaces extends View {
           .when(activeAgent === a.address, el => el.bg("#5b8def26"))
           .when(activeAgent !== a.address, el => el.hover(s => s.bg(t.hover)))
           .on_click(() => a.pane ? run("pane.focus", { pane: a.pane }) : run("tab.select", {id:a.tab}))
-          .on_mouse_down("right", () => a.pane ? this.menu("pane", { pane: a.pane, terminal: a.address }) : this.menu("tab", {id:a.tab, space:r.w.id}))
-          .child(div().id(`agent-tree-${a.address}`).absolute().left(r.tree ? 37 : 17).top(0)
+          .on_mouse_down("right", () => {
+            const tab = a.pane ? "pane" : "tab";
+            const target = a.pane ? { pane: a.pane, terminal: a.address } : { id: a.tab, space: r.w.id };
+            this.menu(tab, target, a.tab && a.tab !== review ? { space: r.w.id, tab: a.tab } : undefined);
+          })
+          .child(div().id(`agent-tree-${a.address}`).absolute().left((r.tree ? 37 : 17) + indent(depth)).top(0)
             .bottom(index === group.length - 1 ? 13 : 0).w(1).bg(t.dim))
-          .child(div().id(`agent-branch-${a.address}`).absolute().left(r.tree ? 37 : 17).top(13)
+          .child(div().id(`agent-branch-${a.address}`).absolute().left((r.tree ? 37 : 17) + indent(depth)).top(13)
             .w(7).h(1).bg(t.dim))
           .child(div().size(7).flex_none().rounded(4).bg(t[a.status] ?? t.dim))
           .child(div().flex_1().min_w(0).truncate().text_size(12)
             .text_color(activeAgent === a.address ? t.foreground : t.muted).child(agentName(a)))
-          .when(this.hoverAgent === a.address && Boolean(a.tab) && groups.review !== a.tab, el => el.child(div().id(`stash-${a.address}`).w(22).h(22).flex().items_center().justify_center().rounded(4)
-            .tooltip(groups.hidden(a.tab) ? "Вернуть вкладку в активные" : "Припрятать вкладку целиком")
-            .hover(s => s.bg(t.hover)).on_mouse_down("left", (_e,cx) => cx.stop_propagation())
-            .on_click((_e,cx) => { cx.stop_propagation(); this.stashTab(r.w.id,a.tab,!groups.hidden(a.tab)); })
-            .child(groups.hidden(a.tab) ? "↑" : "↓")));
-      const active = members.filter(a => !groups.hidden(a.tab)), hidden = members.filter(a => groups.hidden(a.tab));
-      // An agent may exit back to its shell. Its tab must remain reachable and restorable.
-      for (const tab of r.w.tabs || []) if (groups.hidden(tab.id) && tab.id !== groups.review && !hidden.some(a => a.tab === tab.id)) {
-        hidden.push({address:tab.id, tab:tab.id, pane_name:tab.name || "Terminal"});
+          .when(this.hoverAgent === a.address && Boolean(a.tab) && review !== a.tab, el => {
+            const stashed = inStashGroup(groupData, a.tab, quickGroup);
+            return el.child(div().id(`stash-${a.address}`).w(22).h(22).flex().items_center().justify_center().rounded(4)
+              .tooltip(stashed ? "Вернуть вкладку на верхний уровень" : "Переместить вкладку в «Припрятанные»")
+              .hover(s => s.bg(t.hover)).on_mouse_down("left", (_e,cx) => cx.stop_propagation())
+              .on_click((_e,cx) => { cx.stop_propagation(); this.stashTab(r.w.id,a.tab,!stashed); })
+              .child(stashed ? "↑" : "↓"));
+          });
+      // A grouped agent may exit back to its shell; keep the grouped tab reachable.
+      const represented = new Set(members.map(a => a.tab));
+      for (const tab of r.w.tabs || []) if (groupData.tabs[tab.id] && tab.id !== review && !represented.has(tab.id)) {
+        members.push({address:tab.id, tab:tab.id, pane_name:tab.name || "Terminal"});
       }
-      const heading = text => div().pl(r.tree ? 40 : 17).text_size(11).text_color(t.dim).child(text);
-      const folded = this.foldedStash.has(r.w.id);
-      return v_flex().flex_none().child(this.row(r,t,open)).when(open, el => el
-        .when(hidden.length > 0, row => row.child(heading("Активные")))
-        .children(active.map(agentRow))
-        .when(hidden.length > 0, row => row.child(h_flex().id(`space-stash-toggle-${r.w.id}`)
-          .pl(r.tree ? 40 : 17).h(24).gap(6).items_center().rounded(7).text_size(11).text_color(t.dim)
-          .cursor_pointer().hover(s => s.bg(t.hover))
-          .tooltip(folded ? "Показать припрятанные" : "Свернуть припрятанные")
-          .on_click((_e, cx) => {
-            if (folded) this.foldedStash.delete(r.w.id);
-            else this.foldedStash.add(r.w.id);
-            localStorage.setItem(FOLDED_STASH, JSON.stringify([...this.foldedStash]));
-            cx.notify();
-          })
-          .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none())
-          .child("Припрятанные"))
-          .when(!folded, group => group.children(hidden.map(agentRow)))));
+      const tree = sidebarGroupRows(groupData, members).flatMap(({ group, members, depth }) => {
+        if (members) return members.map((a, i) => agentRow(a, i, members, depth));
+        return [h_flex().id(`agent-group-${group.id}`).h(24).pl((r.tree ? 40 : 17) + indent(depth)).pr(8).gap(6)
+          .items_center().rounded(7).text_size(12).text_color(t.muted).cursor_pointer().hover(s => s.bg(t.hover))
+          .on_click((_e, cx) => this.toggleGroup(r.w.id, group.id, cx))
+          .on_mouse_down("right", () => this.groupMenu({ space: r.w.id, group: group.id }))
+          .child(svg(`mods/workspace-chrome/chevron-${group.folded ? "right" : "down"}.svg`).size(11).flex_none())
+          .child(div().truncate().child(group.name))];
+      });
+      return v_flex().flex_none().child(this.row(r,t,open)).when(open, el => el.children(tree));
     };
     // Where the active space's row lands among the children this returns: the list scrolls by its direct
     // children, and machine headers, login notes and loading rows count too.
@@ -600,7 +665,7 @@ export default class Spaces extends View {
         } else if (from === w.id) run("space.select", { id: w.id });
         cx.notify();
       })
-      .on_mouse_down("right", () => this.menu("space", { id: w.id }))
+      .on_mouse_down("right", () => this.menu("space", { id: w.id }, { space: w.id }))
       .child(
         h_flex()
           .gap(9)
@@ -636,12 +701,13 @@ export default class Spaces extends View {
       .when(w.active, (el) => el.bg(t.selected))
       .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
       .on_click(() => run("space.select", { id: w.id }))
-      .on_mouse_down("right", () => this.menu("space", { id: w.id }))
+      .on_mouse_down("right", () => this.menu("space", { id: w.id }, { space: w.id }))
       .child(div().text_color(w.active ? t.foreground : t.muted).child(String(i + 1)))
       .child(div().absolute().right(5).text_color(tone(t, w.status)).child(glyph(w.status))));
   }
 
   render() {
+    if (this.groupEditor) return this.groupEditor.draw();
     const t = theme();
     const collapsed = narrow();
     const palette = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];

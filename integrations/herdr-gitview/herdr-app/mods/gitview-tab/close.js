@@ -1,4 +1,5 @@
-import { focused, notify, panes, spaces } from "herdr";
+import { focused, notify, panes, shared, spaces } from "herdr";
+import { closeNeighbor } from "./tab-groups.js";
 import { origins, ownSource, ownTab } from "./shared.js";
 import { closeEditorOf, setEditor } from "./editors.js";
 import { run } from "./telemetry.js";
@@ -6,10 +7,15 @@ import { run } from "./telemetry.js";
 export async function closeCurrent(space, tab) {
   const current = () => focused()?.space === space && focused()?.tab === tab;
   if (!tab || !space || !current()) return;
-  if (ownTab(space) !== tab) return run("tab.close", { id: tab });
+  const currentSpace = spaces().find(s => s.id === space);
+  if (ownTab(space) !== tab) {
+    const back = closeNeighbor(currentSpace, shared, tab);
+    if (back) run("tab.select", { id: back });
+    return run("tab.close", { id: tab });
+  }
   const back = origins()[space];
   const after = [{ run: ["tab.close", { id: tab, confirmed: true }] }];
-  if (spaces().find(s => s.id === space)?.tabs.some(t => t.id === back)) {
+  if (currentSpace?.tabs.some(t => t.id === back)) {
     after.push({ run: ["tab.select", { id: back }] });
     const terminal = ownSource(space, tab)?.terminal;
     const pane = terminal && panes().find(p => p.tab === back && p.terminal === terminal);

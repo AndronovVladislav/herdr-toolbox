@@ -29,7 +29,7 @@ export function askIgnore(row, where, source = null) {
     { run: ["gitview.key:r"] },
   ] });
   openOverlay({
-    mod: "gitview-ask", kind: "dialog", modal: true, width: 520, height: 230,
+    mod: "gitview-ask", kind: "dialog", width: 520, height: 230,
     props: {
       title: "Ignore file or folder",
       detail: `${path}\n.gitignore: shared rules. info/exclude: local repository rules (all worktrees).`
@@ -56,7 +56,6 @@ export function confirmDiscard(mod, what, payload) {
   openOverlay({
     mod: "confirm",
     kind: "dialog",
-    modal: true,
     width: 420,
     height: 190,
     props: { title: "Discard changes?", detail: `${what}: this can't be undone.`, command: { name: `${mod}.discard:${token}` } },
@@ -87,6 +86,6 @@ export async function sendNotes(key, space) {
   }));
   const { message } = await gv(["notes", "--", JSON.stringify(plain)]);
   const height = Math.min(420, 140 + 32 * Math.max(1, agents().length));
-  openOverlay({ mod: "gitview-agents", kind: "dialog", modal: true, width: 460, height, props: { message, count: notes.length, space, key, ids: notes.map((n) => n.id) } });
+  openOverlay({ mod: "gitview-agents", kind: "dialog", width: 460, height, props: { message, count: notes.length, space, key, ids: notes.map((n) => n.id) } });
   return true;
 }

@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
-const groups = fs.readFileSync('mods/spaces-agents/tab-groups.js', 'utf8').replace(/export /g, '');
+const groups = ['tab-groups.js', 'agent-groups.js', 'pi-session-name.js'].map(file => fs.readFileSync(`mods/spaces-agents/${file}`, 'utf8').replace(/export /g, '')).join('\n');
 const source = groups + '\n' + fs.readFileSync('mods/spaces-agents/main.js', 'utf8')
   .replace(/^import .*;\n/gm, '').replace(/export default class/, 'class').replace(/export function /g, 'function ');
 const { agentsForSpace, agentName, agentOrder } = vm.runInNewContext(source + '\n({agentsForSpace, agentName, agentOrder})', { View: class {} });
@@ -34,7 +34,7 @@ function renderRows(active, tree = null, count = 1, activeSpace = 'one', focusSp
       address: index ? `agent-${index}` : 'agent', pane: `pane-${index}`, space: 'one',
       tab: tabs[index]?.id, pane_name: index ? `Task ${index}` : 'Task', status: 'working',
     })),
-    terminals: () => [], spaces: () => [space, empty], machines: () => [],
+    panes: () => [], props: () => ({ menuMod: "menu" }), terminals: () => [], spaces: () => [space, empty], machines: () => [],
     focused: () => focusSpace === null ? null : ({ agent: active, space: focusSpace }), shared: key => saved[key] ?? {}, setShared: (key,value) => { saved[key] = value; },
     openOverlay: menu => commands.push(['menu', menu]), run: (...args) => commands.push(args), localStorage: { setItem: (key, value) => { saved[key] = value; } },
   });
@@ -48,51 +48,33 @@ function renderRows(active, tree = null, count = 1, activeSpace = 'one', focusSp
   return elements;
 }
 
-test('stash changes only group membership; focus does not restore and returning is explicit', () => {
-  const tabs = [{id:'other',active:false},{id:'review-task',active:true}];
+test('hover arrow lazily creates an ordinary group and never switches tabs', () => {
+  const tabs = [{id:'other',active:false},{id:'task',active:true}];
   const els = renderRows('agent-1',null,2,'one','one',tabs), cx = {stop_propagation(){},notify(){}};
+  const key = 'spaces-agents.groups.v1';
   const redraw = () => { els.length = 0; els.view.grouped({},false); };
   const row = () => els.find(el=>el.id?.[0]==='agent-agent-1');
-  const actions = () => els.filter(el=>el.id?.[0]?.startsWith('stash-'));
-  assert.equal(actions().length,0);
+  assert.equal(els.saved[key],undefined);
+  assert.ok(!els.some(el => el.child?.[0] === 'Активные'));
   row().on_hover[0](true,cx); redraw();
-  assert.deepEqual(actions().map(el=>el.child[0]),['↓']);
-  actions()[0].on_click[0]({},cx);
-  redraw(); row().on_hover[0](true,cx); redraw();
-  assert.deepEqual(actions().map(el=>el.child[0]),['↑']);
-  row().on_hover[0](false,cx); redraw(); assert.equal(actions().length,0);
-  const key='spaces-agents.stashed-tabs.v1';
-  assert.equal(els.saved[key]['review-task'],'one');
-  assert.equal(els.commands.at(-1)[0],'tab.select'); assert.equal(els.commands.at(-1)[1].id,'other');
-  els.find(el=>el.id?.[0]==='agent-agent-1').on_click[0]();
-  assert.equal(els.commands.at(-1)[0],'pane.focus'); assert.equal(els.saved[key]['review-task'],'one');
-  els.view.stashTab('one','review-task',false); assert.equal(els.saved[key]['review-task'],undefined);
-});
-
-test('stash disclosure hides rows, not membership or the active group', () => {
-  const tabs = [{id:'task',active:true}, {id:'hidden'}, {id:'shell',name:'Shell'}];
-  const els = renderRows('agent',null,2,'one','one',tabs);
-  const key = 'spaces-agents.stashed-tabs.v1';
-  const membership = {hidden:'one',shell:'one'};
-  els.saved[key] = membership;
-  const redraw = () => { els.length = 0; els.view.grouped({},false); };
-  const find = id => els.find(el => el.id?.[0] === id);
-  const click = () => find('space-stash-toggle-one').on_click[0]({}, {notify(){}});
+  els.find(el=>el.id?.[0]==='stash-agent-1').on_click[0]({},cx);
   redraw();
-  assert.ok(find('agent-agent-1'));
-  assert.ok(find('agent-shell'));
-  click(); redraw();
-  assert.ok(find('space-stash-toggle-one'));
-  assert.ok(find('agent-agent'));
-  assert.equal(find('agent-agent-1'),undefined);
-  assert.equal(find('agent-shell'),undefined);
-  assert.equal(els.saved['spaces-agents.folded-stash'],'["one"]');
-  assert.equal(els.saved[key],membership);
-  assert.deepEqual(els.commands,[]);
-  click(); redraw();
-  assert.ok(find('agent-agent-1'));
-  assert.ok(find('agent-shell'));
-  assert.equal(els.saved['spaces-agents.folded-stash'],'[]');
+  const state = els.saved[key].one;
+  assert.equal(state.groups[0].name, 'Припрятанные');
+  assert.equal(state.tabs.task, state.groups[0].id);
+  assert.deepEqual(els.commands, []);
+  els.view.stashTab('one','other',true);
+  assert.equal(els.saved[key].one.groups.length, 1);
+  assert.equal(els.saved[key].one.tabs.other, state.groups[0].id);
+  els.saved[key].one.groups.push({ id:'nested', parent:state.groups[0].id, name:'Nested' });
+  els.saved[key].one.tabs.task = 'nested';
+  redraw(); row().on_hover[0](true,cx); redraw();
+  const restore = els.find(el=>el.id?.[0]==='stash-agent-1');
+  assert.equal(restore.child[0], '↑');
+  restore.on_click[0]({},cx);
+  assert.equal(els.saved[key].one.tabs.task, undefined);
+  assert.deepEqual(els.commands, []);
+  assert.equal(els.saved['spaces-agents.stashed-tabs.v1'],undefined);
 });
 
 test('space_heading__stronger_than_agent__keeps_readable_text', () => {
@@ -244,10 +226,35 @@ test('right click targets the clicked pane or space without focusing it', () => 
   for (const [id, type, target] of [['agent-agent-1','pane',{pane:'pane-1', terminal:'agent-1'}], ['space-empty','space',{id:'empty'}]]) {
     elements.find(el => el.id?.[0] === id).on_mouse_downright[1]();
     const props = elements.commands.at(-1)[1].props;
-    assert.equal(props.tab, type);
-    assert.deepEqual({...props.target}, target);
+    assert.equal(elements.commands.at(-1)[1].mod, 'menu');
+    const native = props;
+    assert.equal(native.tab, type);
+    assert.deepEqual({...native.target}, target);
   }
   assert.equal(elements.commands.length, 2);
+});
+
+test('nested group folding hides only its rows and an agent menu targets the entire tab', () => {
+  const els = renderRows('agent', null, 2, 'one', 'one', [{id:'a',active:true},{id:'b'}]);
+  const key = 'spaces-agents.groups.v1';
+  els.saved[key] = { one: {
+    groups: [{id:'outer', name:'Outer'}, {id:'inner', parent:'outer', name:'Inner'}],
+    tabs: {b:'inner'},
+  } };
+  const redraw = () => { els.length = 0; els.view.grouped({}, false); };
+  const find = id => els.find(el => el.id?.[0] === id);
+  redraw();
+  assert.ok(find('agent-agent-1'));
+  find('agent-agent-1').on_mouse_downright[1]();
+  assert.equal(els.commands.at(-1)[1].props.agentGroupMenu.tab, 'b');
+  assert.equal(els.commands.at(-1)[1].kind, 'popup');
+  find('agent-group-outer').on_click[0]({}, {notify(){}});
+  redraw();
+  assert.ok(find('agent-agent'));
+  assert.equal(find('agent-group-inner'), undefined);
+  assert.equal(find('agent-agent-1'), undefined);
+  assert.equal(els.saved[key].one.tabs.b, 'inner');
+  assert.equal(els.saved['spaces-agents.stashed-tabs.v1'], undefined);
 });
 
 test('agent navigation follows space and agent display order, excluding subagents', () => {
@@ -256,10 +263,17 @@ test('agent navigation follows space and agent display order, excluding subagent
     { w: { id: 'local', machine: null, tabs: [] } },
   ];
   const agents = [
-    { address: 'z', space: 'local', pane_name: 'Z' },
-    { address: 'a', space: 'local', pane_name: 'A' },
+    { address: 'z', space: 'local', pane_name: 'Z', tab: 'tz' },
+    { address: 'a', space: 'local', pane_name: 'A', tab: 'ta' },
     { address: 'child', space: 'local', pane_name: 'Child' },
     { address: 'remote', space: 'remote', pane_name: 'Remote' },
   ];
   assert.deepEqual(Array.from(agentOrder(rows, agents, [{ address: 'child', parent: 'a' }])), ['a', 'z', 'remote']);
+  const groups = [{id:'stash', name:'Припрятанные'}, {id:'work', name:'Work'}, {id:'nest', parent:'work', name:'Nested'}];
+  const saved = { local: { groups, tabs: {ta:'stash', tz:'nest'} } };
+  const order = (hidden) => Array.from(agentOrder(rows, agents, [{address:'child', parent:'a'}], saved, hidden));
+  assert.deepEqual(order(), ['z', 'a', 'remote']);
+  groups[1].folded = true;
+  assert.deepEqual(order(), ['a', 'remote']);
+  assert.deepEqual(order(space => space.id === 'local'), ['remote']);
 });

@@ -17,7 +17,7 @@ test('ignore_dialog__file_or_folder__explicit_target_and_frozen_repo', () => {
     actions.askIgnore(row, where);
     const dialog = world.overlays[0];
     assert.equal(dialog.mod, 'gitview-ask');
-    assert.equal(dialog.modal, true);
+    assert.notEqual(dialog.modal, true);
     const choices = dialog.props.choices;
     assert.deepEqual(choices.map(c => c.label), ['.gitignore', '.git/info/exclude', 'Cancel']);
     for (const [index, target] of ['gitignore', 'exclude'].entries()) {

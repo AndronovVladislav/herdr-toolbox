@@ -6,8 +6,9 @@
 
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
+import { agentLabel } from "./agent-label.js";
 import { tabGroups } from "./tab-groups.js";
-import { agents, closeOverlay, focused, nextCommand, notify, props, shared, spaces, theme } from "herdr";
+import { agents, closeOverlay, focused, nextCommand, notify, panes, props, shared, spaces, theme } from "herdr";
 import { gv } from "./engine.js"; // links to ../gitview (install copies them)
 import { removeNotes } from "./shared.js";
 
@@ -49,11 +50,12 @@ export default class SendNotes extends View {
     if (!agent || this.busy) return;
     this.busy = true;
     const { message, overlay, ids, key } = this.given;
+    const label = agentLabel(agent, panes());
     cx.spawn(async (cx) => {
       try {
         await gv(["send", "--terminal", agent.address, ...(submit ? ["--submit"] : []), "--", message]);
         if (key && ids?.length) removeNotes(key, ids);
-        notify({ title: "gitview", body: `notes ${submit ? "sent" : "placed"}: ${agent.program?.name ?? agent.app ?? agent.address}`, level: "success" });
+        notify({ title: "gitview", body: `notes ${submit ? "sent" : "placed"}: ${label}`, level: "success" });
         closeOverlay(overlay);
       } catch (e) {
         this.busy = false;
@@ -66,6 +68,7 @@ export default class SendNotes extends View {
   render() {
     const t = theme();
     const p = this.given ?? {};
+    const allPanes = panes();
     const shown = this.list();
     this.cursor = Math.min(this.cursor, Math.max(0, shown.length - 1));
     return v_flex()
@@ -103,7 +106,7 @@ export default class SendNotes extends View {
                 .hover((s) => s.bg(t.hover))
                 .on_click((ev, cx) => this.choose(a, ev.modifiers.shift || ev.modifiers.platform, cx))
                 .child(div().size(7).rounded(4).bg(t[a.status] ?? t.unknown))
-                .child(div().font_semibold().child(a.program?.name ?? a.app ?? "agent"))
+                .child(div().min_w(0).max_w(240).truncate().font_semibold().child(agentLabel(a, allPanes)))
                 .child(div().text_color(t.muted).child(a.status))
                 .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`${a.space_name} / ${a.tab_name}`))
                 .child(div().text_color(t.dim).child(a.address)),
